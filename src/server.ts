@@ -154,7 +154,7 @@ app.get("/", async (_req, reply) => {
   <p class="muted">Reserve a unit and watch the count hold the line under load:</p>
   <pre>curl -X POST ${"https://holdfast-50gt.onrender.com"}/reserve \\
   -H 'content-type: application/json' \\
-  -d '{"sku":"SKU-1","qty":1}'</pre>
+  -d '{"sku":"BREAD-400G","qty":1}'</pre>
 
   <h3>Endpoints</h3>
   <div class="grid muted">
