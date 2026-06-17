@@ -24,3 +24,22 @@ export const optimisticCasAttempts = new client.Histogram({
   buckets: [1, 2, 3, 5, 8, 13, 21],
   registers: [registry],
 });
+
+/**
+ * Lock-path contention counter. Incremented on every lost optimistic CAS race
+ * (the version moved out from under us, forcing a re-read). Unlike
+ * qc_optimistic_cas_attempts — a histogram recorded only at the HTTP layer for
+ * *successful* reservations — this fires from inside the strategy itself, so it
+ * captures contention on every code path (HTTP, basket, RETRY_EXHAUSTED) and
+ * even when no reservation ultimately succeeds.
+ *
+ * Why an operator needs it: on a hot SKU (last units of a flash-sale item)
+ * rising `rate(qc_cas_retries_total)` is the leading indicator of contention —
+ * it climbs *before* reservations start failing with RETRY_EXHAUSTED, i.e.
+ * before contention turns into dropped sales. It's the metric you alert on.
+ */
+export const casRetriesTotal = new client.Counter({
+  name: "qc_cas_retries_total",
+  help: "Lost optimistic compare-and-swap races (hot-row contention); leading indicator before RETRY_EXHAUSTED failures",
+  registers: [registry],
+});
