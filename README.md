@@ -2,7 +2,7 @@
 
 > *hold·fast* — a firm grip that won't let go.
 
-An inventory-reservation engine that **never oversells under concurrency** — the hardest correctness problem in quick-commerce (Zepto / Blinkit / Instamart). It implements and **benchmarks three concurrency-control strategies** against real Postgres, with idempotent order placement, a reservation lifecycle, and Prometheus observability.
+An inventory-reservation engine that **never oversells under concurrency** — a core correctness problem in quick-commerce (Zepto / Blinkit / Instamart). It implements and **benchmarks three concurrency-control strategies** against real Postgres, with idempotent order placement, a reservation lifecycle, and Prometheus observability.
 
 This is a focused backend, not a CRUD app. The interesting part is the concurrency correctness — and it's **proven by tests**, not claimed.
 
@@ -21,20 +21,22 @@ A naïve `read → check → write` has a race: two requests both read "1 left" 
 `test/concurrency.test.ts` fires **500 concurrent buyers at 50 units** for every strategy and asserts the invariants that must always hold:
 
 ```
-winners ≤ stock          // never oversell
+winners ≤ stock                   // never oversell
 available = stock − winners ≥ 0   // conservation; DB CHECK is the backstop
-reserved = winners               // ledger matches reality
-held_orders = winners            // exactly one order per winner
+reserved = winners                // ledger matches reality
+held_orders = winners             // exactly one order per winner
 ```
 
+`npm test` runs the whole proof against a real Postgres — **14 tests across 6 files** (all passing):
+
 ```
-✓ never oversells under contention [atomic]
-✓ never oversells under contention [pessimistic]
-✓ never oversells under contention [optimistic]
-✓ sells every unit [atomic|pessimistic|optimistic]      // full utilization
-✓ idempotent placement: same key ×100 concurrent → ONE reservation
-✓ reservation lifecycle: expired holds return stock; confirmed ones don't
-9 passed
+✓ test/concurrency.test.ts  (6)  never oversells / sells every unit, ×3 strategies
+✓ test/idempotency.test.ts  (2)  same key ×100 concurrent → ONE reservation
+✓ test/basket.test.ts       (2)  100 opposite-order baskets, 0 deadlocks
+✓ test/sharded.test.ts      (2)  aggregate no-oversell across shards
+✓ test/chaos.test.ts        (1)  fails closed under ~100 killed transactions
+✓ test/lifecycle.test.ts    (1)  expired holds return stock; confirmed ones don't
+14 passed
 ```
 
 `available INTEGER NOT NULL CHECK (available >= 0)` is the last line of defense: even a buggy strategy aborts the transaction instead of overselling.
@@ -51,30 +53,32 @@ held_orders = winners            // exactly one order per winner
 
 ### Benchmark (measured, not guessed)
 
-`tsx src/bench.ts 2000 3` — **2000 buyers all contending on one hot row**, local Postgres 16, pool=32, median of 3 rounds:
+`npm run bench 2000 3` (= `tsx src/bench.ts 2000 3`) — **2000 buyers all contending on one hot row** through the full `reserve()` path (transaction + idempotency check + order insert), median of 3 rounds after a warmup. A representative run on one machine (Apple Silicon, local Postgres 16, pool=32):
 
 | strategy | throughput (res/s) | latency (ms) | avg CAS attempts/win |
 |---|---|---|---|
-| atomic | ~4,200 | ~475 | 1.00 |
-| pessimistic | ~4,300 | ~465 | 1.00 |
-| optimistic | ~3,400 | ~580 | **2.00** |
+| atomic | ~3,600 | ~550 | 1.00 |
+| pessimistic | ~3,650 | ~545 | 1.00 |
+| optimistic | ~2,800 | ~720 | **2.01** |
 
-**Reading the result:** when every request hammers the *same* row, pessimistic and atomic serialize efficiently; optimistic loses because it averages 2 CAS attempts per win (it retries the lost races). Optimistic's advantage shows up when contention is *spread across many rows* — the inverse workload. *(Numbers are a single-machine local benchmark; rerun on your hardware.)*
+**Reading the result:** absolute numbers are hardware- and load-dependent — what's reproducible is the *shape*. When every request hammers the *same* row, pessimistic and atomic serialize efficiently and stay close; optimistic trails because it averages ~2 CAS attempts per win (it retries the lost races, confirmed by the `avg CAS attempts/win` column). Optimistic's advantage shows up when contention is *spread across many rows* — the inverse workload. *(Single-machine local benchmark — run the command above on your hardware to get your own numbers; expect the ordering to hold, not the exact figures.)*
 
 ---
 
 ## Scaling a hot SKU (sharded stock)
 
-A single inventory row is a single lock — the ceiling on a viral SKU. The fix is to **split that SKU's stock across N shard rows**; a reservation hits a random shard (falling back through the rest), so concurrent buyers contend on N locks instead of one. Same total demand, spread out:
+A single inventory row is a single lock — the ceiling on a viral SKU. The fix is to **split that SKU's stock across N shard rows**; a reservation hits a random shard (falling back through the rest), so concurrent buyers contend on N locks instead of one. Same total demand, spread out — a representative `npm run bench:sharded 2000 3` run on the same machine as above:
 
 | shards | throughput (res/s) | vs 1 shard |
 |---|---|---|
-| 1 | ~14,000 | 1.00× |
-| 4 | ~27,000 | 1.9× |
-| 16 | ~49,000 | 3.5× |
-| 64 | ~49,000 | 3.5× (plateau — pool/CPU bound) |
+| 1 | ~13,700 | 1.00× |
+| 4 | ~28,000 | ~2.0× |
+| 16 | ~46,000 | ~3.3× |
+| 64 | ~46,000 | ~3.3× (plateau — pool/CPU bound) |
 
-Aggregate correctness is unchanged (`test/sharded.test.ts`): total stock = sum of shards, fallback ensures every unit still sells, and no shard can go negative. Diminishing returns past ~16 shards on this machine — the honest shape of the curve. (`npm run bench:sharded`; `src/domain/sharded.ts`.)
+> **What these numbers are (and aren't):** this table measures the bare sharded decrement (`reserveSharded` — a single autocommit `UPDATE`), so its absolute throughput is **not comparable** to the strategy table above, which times the full `reserve()` transaction (idempotency check + order insert). Different operations, measured separately on purpose. The claim here is the **relative curve** — splitting one hot row across shards lifts throughput ~3× before it plateaus — not the absolute res/s.
+
+Aggregate correctness is unchanged (`test/sharded.test.ts`): total stock = sum of shards, fallback ensures every unit still sells, and no shard can go negative. Diminishing returns past ~16 shards on this machine, where it goes pool/CPU-bound — the honest shape of the curve. (`npm run bench:sharded`; `src/domain/sharded.ts`.)
 
 ## Idempotency (money-movement discipline)
 
@@ -113,8 +117,9 @@ export DATABASE_URL=postgresql://localhost:5432/holdfast
 
 npm install
 npm run migrate
-npm test            # the proof (needs Postgres)
-npx tsx src/bench.ts 2000 3   # the benchmark
+npm test            # the proof — 14 tests, needs Postgres
+npm run bench 2000 3          # strategy benchmark (full reserve path)
+npm run bench:sharded 2000 3  # sharded hot-SKU benchmark (relative curve)
 
 npm run seed && npm start     # HTTP server on :3000
 curl -XPOST localhost:3000/reserve -H 'idempotency-key: a1' \
