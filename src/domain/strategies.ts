@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import type { DecrementResult, Strategy } from "./types";
+import { casRetriesTotal } from "../infra/metrics";
 
 /**
  * Three ways to decrement inventory safely under concurrency. Each runs inside
@@ -93,7 +94,9 @@ export async function decrementOptimistic(
     if (swap.rowCount === 1) {
       return { ok: true, remaining: swap.rows[0]!.available, attempts: attempt };
     }
-    // Lost the race (version moved). Loop re-reads the freshly committed row.
+    // Lost the race (version moved). Record the contention so operators can see
+    // it building, then loop to re-read the freshly committed row.
+    casRetriesTotal.inc();
   }
   return { ok: false, reason: "RETRY_EXHAUSTED" };
 }
