@@ -12,7 +12,9 @@ export interface ReserveRequest {
 export type ReserveFailure =
   | "INSUFFICIENT_STOCK"
   | "RETRY_EXHAUSTED"
-  | "NOT_FOUND";
+  | "NOT_FOUND"
+  /** Idempotency key maps to a reservation that already expired/released — its stock is gone, so it can't be replayed as a live hold. */
+  | "RESERVATION_EXPIRED";
 
 export type ReserveResult =
   | {

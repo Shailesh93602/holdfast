@@ -25,6 +25,7 @@ const app = Fastify({ logger: true });
 function failureCode(reason: string): number {
   if (reason === "NOT_FOUND") return 404;
   if (reason === "INSUFFICIENT_STOCK") return 409;
+  if (reason === "RESERVATION_EXPIRED") return 410; // Gone — the held reservation already expired
   return 503; // RETRY_EXHAUSTED
 }
 
