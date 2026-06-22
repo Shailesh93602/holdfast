@@ -30,15 +30,24 @@ export async function reserve(
     await client.query("BEGIN");
 
     if (idempotencyKey) {
-      const existing = await client.query<{ id: string }>(
-        `SELECT id FROM orders WHERE idempotency_key = $1`,
+      const existing = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM orders WHERE idempotency_key = $1`,
         [idempotencyKey],
       );
       if (existing.rowCount && existing.rowCount > 0) {
+        const prior = existing.rows[0]!;
         await client.query("ROLLBACK");
+        // A RELEASED order's hold already expired and returned its stock to the
+        // pool. Replaying its key must NOT report a live reservation — that would
+        // tell the caller they hold stock they don't. Surface it truthfully so
+        // the caller places a fresh order (new key) instead of trusting a dead
+        // hold. HELD/CONFIRMED orders are still real, so they dedup as before.
+        if (prior.status === "RELEASED") {
+          return { ok: false, reason: "RESERVATION_EXPIRED" };
+        }
         return {
           ok: true,
-          orderId: existing.rows[0]!.id,
+          orderId: prior.id,
           remaining: -1,
           deduped: true,
         };
