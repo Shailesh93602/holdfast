@@ -6,6 +6,8 @@ An inventory-reservation engine that **never oversells under concurrency** — a
 
 This is a focused backend, not a CRUD app. The interesting part is the concurrency correctness — and it's **proven by tests**, not claimed.
 
+> **[DESIGN_NOTES.md](DESIGN_NOTES.md)** — each mechanism (lock strategies, deadlock-free baskets, idempotency edges, hot-SKU sharding, chaos, the CAS-contention metric) mapped to the exact test/file that proves it, with the engineering trade-offs spelled out.
+
 ---
 
 ## The problem
