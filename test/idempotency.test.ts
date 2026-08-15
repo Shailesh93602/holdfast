@@ -49,6 +49,56 @@ describe("idempotent placement", () => {
     expect(await heldOrderCount(pool, sku)).toBe(1);
   });
 
+  it("a key reused for a DIFFERENT request is refused, not replayed", async () => {
+    const skuA = "IDEMPO-FP-A";
+    const skuB = "IDEMPO-FP-B";
+    await resetSku(pool, skuA, 10);
+    await resetSku(pool, skuB, 10);
+
+    const first = await reserve(pool, { sku: skuA, qty: 1, idempotencyKey: "reuse" });
+    expect(first.ok && !first.deduped).toBe(true);
+
+    // Same key, different SKU. A key is a promise that *this* request happens
+    // once — it is not a name for "whatever I sent first". Replaying it here
+    // would tell the caller they reserved skuB when they actually hold skuA.
+    const reusedSku = await reserve(pool, { sku: skuB, qty: 1, idempotencyKey: "reuse" });
+    expect(reusedSku.ok).toBe(false);
+    if (!reusedSku.ok) expect(reusedSku.reason).toBe("IDEMPOTENCY_KEY_REUSED");
+
+    // Same key, different qty — same rule.
+    const reusedQty = await reserve(pool, { sku: skuA, qty: 7, idempotencyKey: "reuse" });
+    expect(reusedQty.ok).toBe(false);
+    if (!reusedQty.ok) expect(reusedQty.reason).toBe("IDEMPOTENCY_KEY_REUSED");
+
+    // Neither refusal moved any stock.
+    expect((await inventoryOf(pool, skuA)).available).toBe(9);
+    expect((await inventoryOf(pool, skuB)).available).toBe(10);
+    expect(await heldOrderCount(pool, skuB)).toBe(0);
+  });
+
+  it("a key replayed with the same intent but a different strategy still dedups", async () => {
+    const sku = "IDEMPO-FP-STRATEGY";
+    await resetSku(pool, sku, 10);
+
+    const first = await reserve(pool, {
+      sku,
+      qty: 2,
+      strategy: "atomic",
+      idempotencyKey: "strat",
+    });
+    const replay = await reserve(pool, {
+      sku,
+      qty: 2,
+      strategy: "pessimistic",
+      idempotencyKey: "strat",
+    });
+
+    // Strategy picks the locking mechanism, not the business intent.
+    expect(replay.ok && replay.deduped).toBe(true);
+    if (first.ok && replay.ok) expect(replay.orderId).toBe(first.orderId);
+    expect((await inventoryOf(pool, sku)).available).toBe(8);
+  });
+
   it("a key whose hold already expired is NOT replayed as a live reservation", async () => {
     const sku = "IDEMPO-EXPIRED";
     await resetSku(pool, sku, 5);

@@ -9,10 +9,8 @@ it** — so every claim below is checkable, not asserted.
 Run `npm test` (needs a real Postgres) to execute the proofs; run
 `npm run bench` / `npm run bench:sharded` for the throughput claims.
 
-> Citation note: claims tagged **(PR #4)** describe the idempotency-expiry edge,
-> which lands with [PR #4](https://github.com/Shailesh93602/holdfast/pull/4)
-> (`fix/idempotency-expired-replay`). The line numbers for those are valid once
-> #4 is merged to `main`; everything else is on `main` today.
+> Every claim below is on `main` today. Line references are approximate — they
+> drift as the files change; the function and test names are the stable handles.
 
 ---
 
@@ -55,32 +53,63 @@ aborts one with `deadlock detected`. The fix is one line of discipline:
 the same pair of locks in opposite order, so no wait cycle can form. All-or-nothing:
 any out-of-stock line rolls the whole basket back (`basket.ts:45-48`).
 
+**The discipline is global, not per-feature.** The expiry sweeper
+(`sweepExpired`, [`src/domain/lifecycle.ts`](src/domain/lifecycle.ts)) also updates
+many `inventory` rows in one transaction, so it obeys the same total order
+(`ORDER BY sku`). It originally didn't: it walked inventory in whatever order the
+expired orders came back in, which is a lock cycle waiting to happen against a
+basket going the other way. Under a sweep concurrent with 40 carts that reproduced
+as `40P01 deadlock detected` in 4 of 5 runs — surfacing to a real customer as a
+**500 on checkout** whenever the background sweeper overlapped them. Regression
+test: *"sweeps running against concurrent baskets never deadlock"* in
+[`test/e2e/lifecycle.e2e.test.ts`](test/e2e/lifecycle.e2e.test.ts).
+
 > Talking point: "Deadlock freedom isn't a Postgres feature you turn on — it's an
 > invariant you maintain by always acquiring resources in a total order. Same
 > principle as lock-ordering in kernels; here it's `ORDER BY sku`." Directly maps
-> to a quick-commerce multi-item cart checkout.
+> to a quick-commerce multi-item cart checkout. The follow-up worth volunteering:
+> *every* multi-row writer has to honour the order, including the background job
+> nobody thinks about — that's where the real deadlock came from.
 
 ---
 
-## 3. Idempotency — UNIQUE constraint + the perishable-result edge
+## 3. Idempotency — UNIQUE constraint + the two edges that matter
 
 **File:** [`src/domain/reservation.ts`](src/domain/reservation.ts) ·
-**Proof:** [`test/idempotency.test.ts`](test/idempotency.test.ts) — sequential dedup, *"same key fired 100× CONCURRENTLY → exactly one reservation"*, and **(PR #4)** *"a key whose hold already expired is NOT replayed as a live reservation"*
+**Proof:** [`test/idempotency.test.ts`](test/idempotency.test.ts) — sequential dedup, *"same key fired 100× CONCURRENTLY → exactly one reservation"*, *"a key reused for a DIFFERENT request is refused"*, and *"a key whose hold already expired is NOT replayed as a live reservation"* · [`test/e2e/idempotency.e2e.test.ts`](test/e2e/idempotency.e2e.test.ts) for the HTTP status mapping
 
 **Base idempotency (on `main`):** order placement carries an `Idempotency-Key`;
 `orders.idempotency_key` has a UNIQUE constraint. The whole reservation —
 idempotency check + decrement + order insert — is **one transaction**
-(`reservation.ts:30-70`), so a key that loses the insert race hits `23505`, the
+(`reserve`, `src/domain/reservation.ts`), so a key that loses the insert race hits `23505`, the
 transaction rolls back *including its decrement*, and we return the winner's order
-(`isUniqueViolation`, `reservation.ts:82-90`). Net: exactly one reservation per
+(`isUniqueViolation` → `replayOutcome`). Net: exactly one reservation per
 key, proven with 100 concurrent identical requests.
 
-**The expiry edge (HLD-3 / PR #4):** the dedup short-circuit must reflect the
+**The reuse edge — bind the key to the request.** Storing the key isn't enough; a
+key has to *mean* "this exact request happens at most once". A dedup that keys only
+on existence will happily answer `POST {sku: eggs, qty: 9}` with the milk order
+placed earlier under the same key — the caller is then told they hold stock they
+never asked for, which is the worst possible failure for an idempotency layer
+(silent, and wrong in the caller's favour). Each order therefore stores
+`request_fingerprint` — a SHA-256 of the semantic request `{sku, qty}` — and a
+replay whose fingerprint differs is refused with `IDEMPOTENCY_KEY_REUSED`
+(HTTP **409**), never replayed. `strategy` is deliberately outside the hash: it
+selects the locking mechanism, not the business intent, so retrying the same
+reservation with a different strategy is still the same request. The check runs on
+both the sequential path and the lost-the-race (`23505`) path, so a key that races
+a *different* request is judged by the same rule. Rows written before the column
+existed carry `NULL` and stay replayable, so the change ships without a backfill.
+Proof: [`test/idempotency.test.ts`](test/idempotency.test.ts) *"a key reused for a
+DIFFERENT request is refused"* and the HTTP-level cases in
+[`test/e2e/idempotency.e2e.test.ts`](test/e2e/idempotency.e2e.test.ts).
+
+**The expiry edge (HLD-3):** the dedup short-circuit must reflect the
 **current state** of the deduplicated resource, not merely that the key existed.
 A naive `SELECT id WHERE idempotency_key = ?` happily replays a `RELEASED`
 order — a hold that already hit its 2-min TTL and returned its stock to the pool
 — telling the caller they hold a live reservation for stock that's gone. The fix
-makes the dedup **status-aware** (`reservation.ts:32-54`): `HELD`/`CONFIRMED`
+makes the dedup **status-aware** (`replayOutcome`, `reservation.ts`): `HELD`/`CONFIRMED`
 dedup as before; `RELEASED` fails closed with `RESERVATION_EXPIRED`
 (`src/domain/types.ts`), mapped to **HTTP 410 Gone** at the edge
 (`src/server.ts`). No schema change — the replay short-circuits before any insert,
@@ -174,7 +203,11 @@ holds.
 | Basket locking is deadlock-free | `src/domain/basket.ts:36` | `test/basket.test.ts` "opposite order" |
 | Basket all-or-nothing rollback | `src/domain/basket.ts:45-48` | `test/basket.test.ts` "all-or-nothing" |
 | Idempotency: 100× concurrent → 1 reservation | `src/domain/reservation.ts:82-90` | `test/idempotency.test.ts` "100× CONCURRENTLY" |
-| Expired hold not replayed as live (PR #4) | `src/domain/reservation.ts:45-46`, `types.ts`, `server.ts:28` | `test/idempotency.test.ts` "already expired… NOT replayed" |
+| Expired hold not replayed as live (410) | `replayOutcome`, `types.ts`, `server.ts` | `test/idempotency.test.ts` "already expired… NOT replayed" |
+| Key reused for a different request refused (409) | `fingerprintOf` / `replayOutcome`, `src/domain/reservation.ts` | `test/idempotency.test.ts` "reused for a DIFFERENT request" |
+| Sweeper obeys the basket lock order | `src/domain/lifecycle.ts` (`ORDER BY sku`) | `test/e2e/lifecycle.e2e.test.ts` "never deadlock" |
+| API contract + DB state, over real HTTP | `src/server.ts` | `npm run test:e2e` (66 tests) |
+| Landing page renders, links work, responsive | `src/server.ts` `/` route | `npm run test:ui` (9 Playwright checks) |
 | Hot-SKU sharding ~3.5× + no oversell | `src/domain/sharded.ts` | `test/sharded.test.ts` (2) · `npm run bench:sharded 2000 3` |
 | Fails closed under ~100 killed txns | `src/domain/reservation.ts` (single-txn) | `test/chaos.test.ts` |
 | CAS contention observable (leading indicator) | `src/infra/metrics.ts`, `src/domain/strategies.ts:99` | `test/metrics.test.ts` |

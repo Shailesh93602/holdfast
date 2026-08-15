@@ -26,6 +26,9 @@ function failureCode(reason: string): number {
   if (reason === "NOT_FOUND") return 404;
   if (reason === "INSUFFICIENT_STOCK") return 409;
   if (reason === "RESERVATION_EXPIRED") return 410; // Gone — the held reservation already expired
+  // The request is well-formed; it conflicts with the request already bound to
+  // this idempotency key. Clients discriminate on the `reason` in the body.
+  if (reason === "IDEMPOTENCY_KEY_REUSED") return 409;
   return 503; // RETRY_EXHAUSTED
 }
 
@@ -80,8 +83,18 @@ app.post("/reserve-basket", async (req, reply) => {
   return reply.code(201).send(result);
 });
 
+const orderIdParam = z.object({ id: z.string().uuid() });
+
 app.post<{ Params: { id: string } }>("/orders/:id/confirm", async (req, reply) => {
-  const ok = await confirmOrder(pool, req.params.id);
+  // Validate the id before it reaches Postgres. Passing a non-UUID straight
+  // through made the driver raise 22P02 ("invalid input syntax for type uuid"),
+  // which Fastify turned into a 500 that echoed the database error — a server
+  // error for what is plainly a bad request, and an internals leak.
+  const parsed = orderIdParam.safeParse(req.params);
+  if (!parsed.success) {
+    return reply.code(400).send({ ok: false, error: "invalid order id" });
+  }
+  const ok = await confirmOrder(pool, parsed.data.id);
   return ok ? { ok: true } : reply.code(409).send({ ok: false });
 });
 
@@ -106,6 +119,10 @@ app.get("/", async (_req, reply) => {
         reserved: inventory.reserved,
       })
       .from(inventory)
+      // Without an explicit order, `LIMIT 8` returns whichever rows Postgres
+      // happens to hand back — so the "live stock" table could reshuffle
+      // between refreshes. Order it so the page is stable.
+      .orderBy(inventory.sku)
       .limit(8);
     if (rows.length) {
       rowsHtml = rows

@@ -22,6 +22,16 @@ export async function confirmOrder(
  * Release every HELD order past its TTL, returning its stock to `available`.
  * `FOR UPDATE SKIP LOCKED` lets multiple sweepers (or a sweeper racing a
  * confirm) run without blocking each other. Returns how many were released.
+ *
+ * `ORDER BY sku` is load-bearing, not cosmetic. One sweep updates MANY
+ * `inventory` rows in a single transaction — exactly like a multi-item basket
+ * does — so it has to obey the same global lock order that `reserveBasket`
+ * uses (sorted by SKU, see src/domain/basket.ts). Without it the sweeper walked
+ * inventory in whatever order the expired orders came back in; a sweep running
+ * against live cart traffic could then take `eggs → milk` while a basket took
+ * `milk → eggs`, and Postgres aborted one of them with `deadlock detected`.
+ * That surfaced as a real customer's checkout failing with a 500 whenever the
+ * background sweeper happened to overlap it.
  */
 export async function sweepExpired(pool: Pool): Promise<number> {
   const client = await pool.connect();
@@ -30,6 +40,7 @@ export async function sweepExpired(pool: Pool): Promise<number> {
     const expired = await client.query<{ id: string; sku: string; qty: number }>(
       `SELECT id, sku, qty FROM orders
         WHERE status = 'HELD' AND expires_at < now()
+        ORDER BY sku, id
         FOR UPDATE SKIP LOCKED`,
     );
     for (const row of expired.rows) {

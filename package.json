@@ -12,9 +12,11 @@
     "seed": "tsx src/infra/seed.ts",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "test:ui": "playwright test",
     "bench": "tsx src/bench.ts",
     "bench:sharded": "tsx src/sharded-bench.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.ui.json",
     "loadtest": "k6 run loadtest/k6-reserve.js"
   },
   "dependencies": {
@@ -27,6 +29,7 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@types/node": "^22.10.5",
     "@types/pg": "^8.11.10",
     "typescript": "^5.7.2",
