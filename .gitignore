@@ -5,3 +5,9 @@ dist/
 !.env.example
 *.log
 .deploy-url
+
+# Playwright output
+test-results/
+playwright-report/
+blob-report/
+.playwright/

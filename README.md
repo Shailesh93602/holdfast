@@ -29,17 +29,25 @@ reserved = winners                // ledger matches reality
 held_orders = winners             // exactly one order per winner
 ```
 
-`npm test` runs the whole proof against a real Postgres — **14 tests across 6 files** (all passing):
+`npm test` runs the whole proof against a real Postgres — **18 tests across 7 files** (all passing):
 
 ```
 ✓ test/concurrency.test.ts  (6)  never oversells / sells every unit, ×3 strategies
-✓ test/idempotency.test.ts  (2)  same key ×100 concurrent → ONE reservation
+✓ test/idempotency.test.ts  (5)  same key ×100 concurrent → ONE reservation; key-reuse refused
 ✓ test/basket.test.ts       (2)  100 opposite-order baskets, 0 deadlocks
 ✓ test/sharded.test.ts      (2)  aggregate no-oversell across shards
+✓ test/metrics.test.ts      (1)  CAS contention counter moves under lost races
 ✓ test/chaos.test.ts        (1)  fails closed under ~100 killed transactions
 ✓ test/lifecycle.test.ts    (1)  expired holds return stock; confirmed ones don't
-14 passed
+18 passed
 ```
+
+Those run the domain in-process. `npm run test:e2e` runs the same guarantees **through
+the HTTP API against a live server** — 66 tests that assert the response *and* the
+resulting database row, including the no-oversell herd for all three strategies, the
+idempotency edges, sweeper-vs-basket lock ordering, and chaos against the running
+process. `npm run test:ui` adds Playwright checks on the landing page. See
+[Testing](#testing).
 
 `available INTEGER NOT NULL CHECK (available >= 0)` is the last line of defense: even a buggy strategy aborts the transaction instead of overselling.
 
@@ -86,6 +94,11 @@ Aggregate correctness is unchanged (`test/sharded.test.ts`): total stock = sum o
 
 Order placement accepts an `Idempotency-Key`. The `orders.idempotency_key` UNIQUE constraint makes a retried/duplicated request collide instead of reserving twice. The whole thing is one transaction, so a key that loses the race **rolls back its decrement** — net effect: exactly one reservation per key (verified with 100 concurrent identical requests).
 
+Two edges separate a correct idempotency layer from a toy one, and both are enforced:
+
+- **The key is bound to the request, not just stored.** Each order records a hash of what was asked for (`orders.request_fingerprint`). Presenting the same key with a *different* SKU or quantity is refused with `IDEMPOTENCY_KEY_REUSED` (**409**) instead of replaying the original order — otherwise a client bug would be told it holds stock of a SKU it never reserved. The strategy field is excluded from the hash: it picks the locking mechanism, not the business intent.
+- **A perishable result isn't replayed.** A hold that already hit its TTL and returned its stock is `RELEASED`; replaying its key fails closed with `RESERVATION_EXPIRED` (**410 Gone**) rather than reporting a live reservation for stock that's gone.
+
 ## Multi-item baskets (deadlock-safe)
 
 Real carts reserve several SKUs at once, atomically. The trap: if cart A reserves `[milk, eggs]` while cart B reserves `[eggs, milk]` concurrently, naive per-item locking **deadlocks** (A holds milk waiting eggs; B holds eggs waiting milk — Postgres aborts one). `reserveBasket` prevents it by acquiring rows in a single **global order (sorted by SKU)**, so every concurrent basket grabs shared SKUs in the same sequence and no lock cycle can form. All-or-nothing: any out-of-stock line rolls the whole basket back.
@@ -99,7 +112,10 @@ HOLD (TTL 2m) ──confirm──▶ CONFIRMED
    │
    └──expire──▶ RELEASED  (stock returned by the sweeper)
 ```
-A background sweeper (`FOR UPDATE SKIP LOCKED`) returns abandoned holds to stock.
+A background sweeper (`FOR UPDATE SKIP LOCKED`) returns abandoned holds to stock. It
+releases many SKUs in one transaction, so it obeys the **same global lock order as
+baskets** (`ORDER BY sku`) — without that, a sweep overlapping live cart traffic
+deadlocks and takes a customer's checkout down with it.
 
 ## Resilience — fails closed under chaos
 
@@ -131,12 +147,41 @@ curl -XPOST localhost:3000/reserve -H 'idempotency-key: a1' \
 ## API
 | Method | Path | |
 |---|---|---|
-| POST | `/reserve` | `{sku, qty, strategy?}` + optional `Idempotency-Key` header → 201/200/409/404 |
+| POST | `/reserve` | `{sku, qty, strategy?}` + optional `Idempotency-Key` header → 201/200/400/404/409/410 |
 | POST | `/reserve-basket` | `{items:[{sku,qty}], strategy?}` — atomic, deadlock-safe multi-SKU |
 | POST | `/orders/:id/confirm` | HELD → CONFIRMED |
 | GET | `/inventory/:sku` | available / reserved / version |
 | GET | `/metrics` | Prometheus |
 | GET | `/healthz` | liveness |
+
+`/reserve` status codes: **201** reserved · **200** idempotent replay · **400** invalid body ·
+**404** unknown SKU · **409** `INSUFFICIENT_STOCK` or `IDEMPOTENCY_KEY_REUSED` ·
+**410** `RESERVATION_EXPIRED` · **503** `RETRY_EXHAUSTED`. Failures carry a machine-readable
+`reason`, so clients discriminate on the body, not the status alone.
+
+## Testing
+
+Three suites, each proving something the others can't:
+
+```bash
+npm test          # 18 in-process tests — the concurrency proofs against real Postgres
+npm run test:e2e  # 66 end-to-end tests — real HTTP to a live server, asserting DB state
+npm run test:ui   # 9 Playwright checks on the landing page (render, links, 1440 + 390)
+```
+
+`test:e2e` boots the server itself on port 3201 and talks to it over the network, so it
+covers what in-process tests skip: status-code mapping, JSON/validation, pool behaviour
+under HTTP concurrency, and the background sweeper on its real timer. It runs against a
+throwaway database (`E2E_DATABASE_URL`, default `postgresql://localhost:5432/holdfast_e2e`)
+and **refuses to start** against anything that isn't local or explicitly named as a test
+database — the suite rewrites inventory, so it must never be pointed at real data. Before
+any assertion it places a canary reservation over HTTP and requires the row count in that
+database to move, so a stale server bound elsewhere fails the run instead of silently
+passing it.
+
+```bash
+createdb holdfast_e2e && E2E_DATABASE_URL=postgresql://localhost:5432/holdfast_e2e npm run test:e2e
+```
 
 ---
 

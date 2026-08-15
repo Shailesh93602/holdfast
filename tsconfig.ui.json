@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Playwright's `page.evaluate` callbacks run in the browser, so these files
+    // (and only these) need the DOM lib. The backend tsconfig stays DOM-free so
+    // src/ can't reach for a browser global by accident.
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"]
+  },
+  "include": ["test/ui", "playwright.config.ts"]
+}

@@ -14,7 +14,9 @@ export type ReserveFailure =
   | "RETRY_EXHAUSTED"
   | "NOT_FOUND"
   /** Idempotency key maps to a reservation that already expired/released — its stock is gone, so it can't be replayed as a live hold. */
-  | "RESERVATION_EXPIRED";
+  | "RESERVATION_EXPIRED"
+  /** The key was already used for a DIFFERENT request; replaying it would hand back someone else's reservation. */
+  | "IDEMPOTENCY_KEY_REUSED";
 
 export type ReserveResult =
   | {

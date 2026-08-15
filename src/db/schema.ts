@@ -45,6 +45,9 @@ export const orders = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     // UNIQUE makes placement idempotent: a retry collides instead of re-reserving.
     idempotencyKey: text("idempotency_key").unique(),
+    // Hash of the request the key was first used for. A replay carrying a
+    // DIFFERENT request must be refused rather than handed this order back.
+    requestFingerprint: text("request_fingerprint"),
     // Groups the line-item orders created by a single multi-SKU basket.
     basketId: uuid("basket_id"),
     sku: text("sku")

@@ -13,5 +13,7 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  // Browser-side specs are checked by tsconfig.ui.json, which adds the DOM lib.
+  "exclude": ["test/ui"]
 }
